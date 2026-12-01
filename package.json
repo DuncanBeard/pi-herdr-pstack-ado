@@ -1,0 +1,63 @@
+{
+	"name": "@duncanbeard/pi-herdr-pstack-ado",
+	"version": "0.1.0",
+	"description": "pi-herdr-pstack, bundled at one exact version, plus babysit-ado: the Babysit playbook for Azure DevOps Repos through the az CLI",
+	"keywords": [
+		"pi-package",
+		"pi",
+		"herdr",
+		"pstack",
+		"azure-devops"
+	],
+	"license": "MIT",
+	"author": {
+		"name": "DuncanBeard",
+		"url": "https://github.com/DuncanBeard"
+	},
+	"type": "module",
+	"files": [
+		"skills/",
+		"README.md",
+		"LICENSE",
+		"THIRD_PARTY_NOTICES.md",
+		"CHANGELOG.md"
+	],
+	"scripts": {
+		"check": "node --test --test-concurrency=1 test/",
+		"verify:pi": "node scripts/verify-pi-load.mjs"
+	},
+	"engines": {
+		"node": ">=22.19.0"
+	},
+	"dependencies": {
+		"pi-herdr-pstack": "1.1.0"
+	},
+	"bundleDependencies": [
+		"pi-herdr-pstack"
+	],
+	"peerDependencies": {
+		"@earendil-works/pi-ai": "^1.0.3",
+		"@earendil-works/pi-coding-agent": "^1.0.3",
+		"pi-herdr-agents": ">=3.10.0"
+	},
+	"pi": {
+		"extensions": [
+			"./node_modules/pi-herdr-pstack/pi-extension/pstack/index.ts"
+		],
+		"skills": [
+			"./node_modules/pi-herdr-pstack/skills",
+			"./skills"
+		]
+	},
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/DuncanBeard/pi-herdr-pstack-ado.git"
+	},
+	"homepage": "https://github.com/DuncanBeard/pi-herdr-pstack-ado#readme",
+	"bugs": {
+		"url": "https://github.com/DuncanBeard/pi-herdr-pstack-ado/issues"
+	},
+	"publishConfig": {
+		"access": "public"
+	}
+}
