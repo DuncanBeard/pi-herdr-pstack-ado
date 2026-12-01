@@ -1,6 +1,6 @@
 # pi-herdr-pstack-ado
 
-A Pi package for people who use [pi-herdr-pstack](https://www.npmjs.com/package/pi-herdr-pstack) and keep code in Azure DevOps Repos. It ships pi-herdr-pstack unchanged, plus one skill, `babysit-ado`, which drives an Azure DevOps pull request to merge-ready through the az CLI. Install it in place of `npm:pi-herdr-pstack`.
+A Pi package for people who use [pi-herdr-pstack](https://www.npmjs.com/package/pi-herdr-pstack) and keep code in Azure DevOps Repos. It ships pi-herdr-pstack unchanged, plus two skills: `babysit-ado`, which drives an Azure DevOps pull request to merge-ready through the az CLI, and `ado-boards`, which reads and writes Azure Boards work items. Install it in place of `npm:pi-herdr-pstack`.
 
 This release bundles `pi-herdr-pstack@1.1.0`.
 
@@ -8,8 +8,9 @@ This release bundles `pi-herdr-pstack@1.1.0`.
 
 - Everything in pi-herdr-pstack: the `/poteto-mode` and `/setup-pstack` commands and its 80 skills. They load from the bundled copy at `node_modules/pi-herdr-pstack/`, unchanged.
 - `babysit-ado`: the Babysit playbook from pstack, with every `gh` read and write replaced by `az repos`, `az pipelines` and `az devops invoke`. It reads merge status, draft state, policy evaluations, reviewer votes, auto-complete and review threads, and triages the PR Assistant bot skeptically.
+- `ado-boards`: one script for Azure Boards work items on the az CLI's sign-in. It reads items and trees, creates child items without duplicates, changes state, assignee and tags, comments, manages Predecessor links, inserts lines into description sections, and lists a frontier, with every write revision-checked.
 
-That is 81 skills from this package. pi-herdr-agents adds its own.
+That is 82 skills from this package. pi-herdr-agents adds its own.
 
 ## Install
 
@@ -40,6 +41,16 @@ pi-herdr-agents is a peer dependency. Pi does not activate it for you, so instal
 The modes are `check`, `threads-only`, `background` and `drive`, as in pstack's Babysit playbook. Without your explicit authorization, the skill makes no Azure DevOps write: no thread replies or resolutions, votes, build re-queues, auto-complete changes or completions. When it needs one, it asks once and shows the command.
 
 If the repository's work items live in another organization, record that organization in the repository's `docs/agents/issue-tracker.md`. The skill reads it before any `az boards` call.
+
+## Use ado-boards
+
+`ado-boards` needs the az CLI signed in with `az login`. Record the work-item organization and project in the repository's `docs/agents/issue-tracker.md`; the skill reads them from there and passes them on every call.
+
+```bash
+node <skill>/scripts/boards.mjs frontier <map-id> --org <url> --project <name> --tag-prefix wayfinder:
+```
+
+It writes only the items the invoking flow is for, such as a wayfinder ticket or the tickets `to-tickets` produces. Any other work-item write needs your explicit authorization.
 
 ## Upgrade the bundled pi-herdr-pstack
 
