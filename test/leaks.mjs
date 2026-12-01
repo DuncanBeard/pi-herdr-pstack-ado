@@ -20,10 +20,14 @@ function visualStudioHost(text) {
 	return false;
 }
 
-function nonNoreplyEmail(text) {
+/** Addresses the maintainer publishes on purpose, such as the commit identity. */
+const PUBLIC_EMAILS = new Set(["duncan@duncanbeard.com"]);
+
+function nonPublicEmail(text) {
 	const addresses = /([a-z\d.!#$%&'*+/=?^_`{|}~[\]-]+)@([a-z\d-]+(?:\.[a-z\d-]+)+)/gi;
-	for (const [, local, domain] of text.matchAll(addresses)) {
+	for (const [address, local, domain] of text.matchAll(addresses)) {
 		if (local === "git") continue; // An ssh remote's user, as in git@<host>:<path>.
+		if (PUBLIC_EMAILS.has(address.toLowerCase())) continue;
 		// A numeric final label in prose is usually an npm version pin, not a domain.
 		if (/\.[a-z][a-z\d-]*$/i.test(domain) && domain.toLowerCase() !== "users.noreply.github.com") return true;
 	}
@@ -65,7 +69,7 @@ export function scanReleaseLeaks(t) {
 			const label = redact.reduce((value, pattern) => value.replace(pattern, "[redacted]"), location);
 			if (visualStudioHost(contents)) failures.add(`${label}: Visual Studio URL host`);
 			if (/dev\.azure\.com\/(?![<{])/i.test(contents)) failures.add(`${label}: non-placeholder Azure DevOps URL path`);
-			if (nonNoreplyEmail(contents)) failures.add(`${label}: non-GitHub-noreply email address`);
+			if (nonPublicEmail(contents)) failures.add(`${label}: email address outside the public allowlist`);
 			if (/[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}/i.test(contents)) failures.add(`${label}: GUID`);
 			const folded = contents.toLowerCase();
 			if (denylist.some((literal) => folded.includes(literal))) failures.add(`${label}: local leak denylist match`);
