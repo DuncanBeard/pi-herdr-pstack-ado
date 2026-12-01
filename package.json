@@ -23,7 +23,7 @@
 		"CHANGELOG.md"
 	],
 	"scripts": {
-		"check": "node --test --test-concurrency=1 test/",
+		"check": "node --test --test-concurrency=1 \"test/*.test.mjs\"",
 		"verify:pi": "node scripts/verify-pi-load.mjs"
 	},
 	"engines": {
