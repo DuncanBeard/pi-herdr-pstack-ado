@@ -23,6 +23,16 @@ function visualStudioHost(text) {
 /** Addresses the maintainer publishes on purpose, such as the commit identity. */
 const PUBLIC_EMAILS = new Set(["duncan@duncanbeard.com"]);
 
+/** GUIDs that are public, first-party constants, the same in every tenant. */
+const PUBLIC_GUIDS = new Set([
+	"499b84ac-1321-427f-aa17-267ca6975798", // Azure DevOps' resource (application) ID: the token audience.
+]);
+
+function nonPublicGuid(text) {
+	const guids = text.match(/[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}/gi) ?? [];
+	return guids.some((guid) => !PUBLIC_GUIDS.has(guid.toLowerCase()));
+}
+
 function nonPublicEmail(text) {
 	const addresses = /([a-z\d.!#$%&'*+/=?^_`{|}~[\]-]+)@([a-z\d-]+(?:\.[a-z\d-]+)+)/gi;
 	for (const [address, local, domain] of text.matchAll(addresses)) {
@@ -70,7 +80,7 @@ export function scanReleaseLeaks(t) {
 			if (visualStudioHost(contents)) failures.add(`${label}: Visual Studio URL host`);
 			if (/dev\.azure\.com\/(?![<{])/i.test(contents)) failures.add(`${label}: non-placeholder Azure DevOps URL path`);
 			if (nonPublicEmail(contents)) failures.add(`${label}: email address outside the public allowlist`);
-			if (/[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}/i.test(contents)) failures.add(`${label}: GUID`);
+			if (nonPublicGuid(contents)) failures.add(`${label}: GUID`);
 			const folded = contents.toLowerCase();
 			if (denylist.some((literal) => folded.includes(literal))) failures.add(`${label}: local leak denylist match`);
 		};
