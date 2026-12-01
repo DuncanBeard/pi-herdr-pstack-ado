@@ -21,8 +21,9 @@ function visualStudioHost(text) {
 }
 
 function nonNoreplyEmail(text) {
-	const addresses = /[a-z\d.!#$%&'*+/=?^_`{|}~[\]-]+@([a-z\d-]+(?:\.[a-z\d-]+)+)/gi;
-	for (const [, domain] of text.matchAll(addresses)) {
+	const addresses = /([a-z\d.!#$%&'*+/=?^_`{|}~[\]-]+)@([a-z\d-]+(?:\.[a-z\d-]+)+)/gi;
+	for (const [, local, domain] of text.matchAll(addresses)) {
+		if (local === "git") continue; // An ssh remote's user, as in git@<host>:<path>.
 		// A numeric final label in prose is usually an npm version pin, not a domain.
 		if (/\.[a-z][a-z\d-]*$/i.test(domain) && domain.toLowerCase() !== "users.noreply.github.com") return true;
 	}

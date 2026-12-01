@@ -2,17 +2,25 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { delimiter, join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { pathToFileURL } from "node:url";
 
-const USAGE =
-	"usage: node pr-state.mjs <pr-id> [--org <url>] [--watch <minutes> [--interval <seconds>]]";
+const USAGE = [
+	"usage: node pr-state.mjs <pr-id> [--org <url>] [--watch <minutes> [--interval <seconds>]]",
+	"       node pr-state.mjs az <az arguments...>",
+].join("\n");
+
+/** Seconds any single az call may take before it counts as an I/O failure. */
+const AZ_CALL_SECONDS = 90;
 
 const QUERY = {
-	pr: "{id:pullRequestId, status:status, isDraft:isDraft, mergeStatus:mergeStatus, mergeFailureMessage:mergeFailureMessage, source:sourceRefName, target:targetRefName, head:lastMergeSourceCommit.commitId, closedDate:closedDate, autoCompleteSetBy:autoCompleteSetBy.displayName, completion:completionOptions.{mergeStrategy:mergeStrategy, deleteSourceBranch:deleteSourceBranch, bypassPolicy:bypassPolicy}, reviewers:reviewers[].{name:displayName, vote:vote, isRequired:isRequired, hasDeclined:hasDeclined, isContainer:isContainer}, projectId:repository.project.id, repositoryId:repository.id}",
+	pr: "{id:pullRequestId, status:status, isDraft:isDraft, mergeStatus:mergeStatus, mergeFailureMessage:mergeFailureMessage, source:sourceRefName, target:targetRefName, head:lastMergeSourceCommit.commitId, closedDate:closedDate, autoCompleteSetBy:autoCompleteSetBy.displayName, completion:completionOptions.{mergeStrategy:mergeStrategy, deleteSourceBranch:deleteSourceBranch, bypassPolicy:bypassPolicy}, reviewers:reviewers[].{name:displayName, vote:vote, isRequired:isRequired, hasDeclined:hasDeclined, isContainer:isContainer}, repository:repository.name, projectId:repository.project.id, repositoryId:repository.id}",
 	policies:
-		"[?configuration.isEnabled].{evaluationId:evaluationId, status:status, blocking:configuration.isBlocking, type:configuration.type.displayName, buildDefinitionId:configuration.settings.buildDefinitionId, statusName:configuration.settings.statusName, minimumApproverCount:configuration.settings.minimumApproverCount, displayName:configuration.settings.displayName, buildId:context.buildId, buildDefinitionName:context.buildDefinitionName, isExpired:context.isExpired, buildIsNotCurrent:context.buildIsNotCurrent, buildStartedUtc:context.buildStartedUtc}",
+		"[?configuration.isEnabled].{evaluationId:evaluationId, status:status, blocking:configuration.isBlocking, type:configuration.type.displayName, buildDefinitionId:configuration.settings.buildDefinitionId, statusName:configuration.settings.statusName, minimumApproverCount:configuration.settings.minimumApproverCount, displayName:configuration.settings.displayName, buildId:context.buildId, buildDefinitionName:context.buildDefinitionName, isExpired:context.isExpired, buildIsNotCurrent:context.buildIsNotCurrent, buildStartedUtc:context.buildStartedUtc, latestStatusId:context.latestStatusId}",
 	threads:
 		"value[?!isDeleted && comments[0].commentType!='system'].{id:id, status:status, file:threadContext.filePath, line:threadContext.rightFileStart.line, iteration:pullRequestThreadContext.iterationContext.secondComparingIteration, extension:properties.ExtensionName.\"$value\", severity:properties.CommentSeverity.\"$value\", author:comments[0].author.displayName, authorUniqueName:comments[0].author.uniqueName, rootCommentId:comments[0].id, comments:length(comments), text:status!='closed' && comments[].{id:id, author:author.displayName, content:content} || null}",
+	statuses:
+		"value[].{id:id, state:state, description:description, targetUrl:targetUrl, genre:context.genre, name:context.name}",
 	iteration: "value[-1].id",
 };
 
@@ -45,6 +53,15 @@ export function policyName(policy) {
 	);
 }
 
+function buildVerdict(policy) {
+	if (policy.buildId == null) return "requeue";
+	if (policy.isExpired === true || policy.buildIsNotCurrent === true)
+		return "requeue";
+	if (policy.isExpired === false && policy.buildIsNotCurrent === false)
+		return "checks";
+	return "unknown";
+}
+
 /** pass | checks | human | requeue | fail | unknown */
 export function policyVerdict(policy) {
 	const kind = policyKind(policy);
@@ -58,58 +75,75 @@ export function policyVerdict(policy) {
 		case "queued":
 			if (kind === "reviewers" || kind === "other") return "human";
 			if (kind === "status") return "checks";
-			return policy.buildId != null &&
-				policy.isExpired !== true &&
-				policy.buildIsNotCurrent !== true
-				? "checks"
-				: "requeue";
+			return buildVerdict(policy);
 		default:
 			return "unknown";
 	}
 }
 
-const OPEN_THREAD = "active";
 const RESOLVED_THREAD = "closed";
 
 export function isAutomation(thread) {
 	return thread.extension != null;
 }
 
+/** Distinct iterations each review extension commented on: a lower bound on its passes. */
+function passesByExtension(threads) {
+	const iterations = new Map();
+	for (const thread of threads) {
+		if (!isAutomation(thread) || thread.iteration == null) continue;
+		const seen = iterations.get(thread.extension) ?? new Set();
+		seen.add(thread.iteration);
+		iterations.set(thread.extension, seen);
+	}
+	return Object.fromEntries(
+		[...iterations].map(([extension, seen]) => [extension, seen.size]),
+	);
+}
+
 /**
  * The frontier from the PR record and its policy evaluations. Thread triage is
  * the caller's: an open thread triaged fix or ask makes the frontier blocked.
  */
-export function classify({ pr, policies, threads = [], latestIteration = null }) {
+export function classify({
+	pr,
+	policies,
+	threads = [],
+	statuses = [],
+	latestIteration = null,
+}) {
 	const reasons = [];
-	const evaluated = policies.map((policy) => ({
-		name: policyName(policy),
-		kind: policyKind(policy),
-		blocking: policy.blocking === true,
-		status: policy.status,
-		verdict: policyVerdict(policy),
-		evaluationId: policy.evaluationId,
-		buildId: policy.buildId ?? null,
-	}));
+	const statusById = new Map(statuses.map((status) => [status.id, status]));
+	const evaluated = policies.map((policy) => {
+		const status = statusById.get(policy.latestStatusId);
+		return {
+			name: policyName(policy),
+			kind: policyKind(policy),
+			blocking: policy.blocking === true,
+			status: policy.status,
+			verdict: policyVerdict(policy),
+			evaluationId: policy.evaluationId,
+			buildId: policy.buildId ?? null,
+			...(status && {
+				latestStatus: {
+					state: status.state,
+					description: status.description,
+					targetUrl: status.targetUrl,
+				},
+			}),
+		};
+	});
 	const gating = evaluated.filter((policy) => policy.blocking);
 	const has = (verdict) => gating.filter((policy) => policy.verdict === verdict);
+	const reviewers = pr.reviewers ?? [];
 
-	const openThreads = threads.filter((thread) => thread.status === OPEN_THREAD);
-	const unrecognizedThreads = threads.filter(
-		(thread) =>
-			thread.status !== OPEN_THREAD && thread.status !== RESOLVED_THREAD,
+	const openThreads = threads.filter(
+		(thread) => thread.status !== RESOLVED_THREAD,
 	);
-	const automationPasses = new Set(
-		threads
-			.filter((thread) => isAutomation(thread) && thread.iteration != null)
-			.map((thread) => thread.iteration),
-	).size;
-	const olderIteration = (thread) =>
-		latestIteration != null &&
-		thread.iteration != null &&
-		thread.iteration < latestIteration;
 	const summary = {
+		repository: pr.repository ?? null,
 		policies: evaluated,
-		reviewers: (pr.reviewers ?? []).map((reviewer) => ({
+		reviewers: reviewers.map((reviewer) => ({
 			...reviewer,
 			voteMeaning: VOTES[reviewer.vote] ?? `unrecognized vote ${reviewer.vote}`,
 		})),
@@ -117,22 +151,27 @@ export function classify({ pr, policies, threads = [], latestIteration = null })
 			? { setBy: pr.autoCompleteSetBy, ...pr.completion }
 			: null,
 		latestIteration,
-		automationPasses,
+		automationPasses: passesByExtension(threads),
 		openThreads: openThreads.map((thread) => ({
 			id: thread.id,
+			status: thread.status,
 			automation: isAutomation(thread),
+			extension: thread.extension ?? null,
 			severity: thread.severity ?? null,
 			file: thread.file ?? null,
 			line: thread.line ?? null,
 			iteration: thread.iteration ?? null,
-			filedOnOlderIteration: olderIteration(thread),
-		})),
-		unrecognizedThreadStatuses: unrecognizedThreads.map((thread) => ({
-			id: thread.id,
-			status: thread.status,
+			filedOnOlderIteration:
+				latestIteration != null &&
+				thread.iteration != null &&
+				thread.iteration < latestIteration,
 		})),
 	};
-	const result = (frontier) => ({ frontier, reasons, ...summary });
+	const result = (frontier) => {
+		if (openThreads.length > 0)
+			reasons.push(`${openThreads.length} open thread(s) await triage`);
+		return { frontier, reasons, ...summary };
+	};
 
 	if (pr.status === "completed") {
 		reasons.push(`completed at ${pr.closedDate}`);
@@ -152,8 +191,8 @@ export function classify({ pr, policies, threads = [], latestIteration = null })
 	for (const policy of has("fail"))
 		reasons.push(`blocking policy rejected: ${policy.name}`);
 	for (const policy of has("requeue"))
-		reasons.push(`build needs a new run (CI trigger): ${policy.name}`);
-	for (const reviewer of pr.reviewers ?? []) {
+		reasons.push(`build needs a run (CI trigger): ${policy.name}`);
+	for (const reviewer of reviewers) {
 		if (reviewer.vote === -10) reasons.push(`rejected by ${reviewer.name}`);
 		if (reviewer.vote === -5)
 			reasons.push(`waiting for author: ${reviewer.name}`);
@@ -163,7 +202,10 @@ export function classify({ pr, policies, threads = [], latestIteration = null })
 	if (pr.mergeStatus !== "succeeded")
 		reasons.push(`merge status ${pr.mergeStatus} (not computed or unrecognized)`);
 	for (const policy of has("unknown"))
-		reasons.push(`unrecognized policy status ${policy.status}: ${policy.name}`);
+		reasons.push(`unrecognized policy state ${policy.status}: ${policy.name}`);
+	for (const reviewer of reviewers)
+		if (!(reviewer.vote in VOTES))
+			reasons.push(`unrecognized vote ${reviewer.vote}: ${reviewer.name}`);
 	if (reasons.length > 0) return result("unknown");
 
 	for (const policy of has("checks"))
@@ -173,12 +215,45 @@ export function classify({ pr, policies, threads = [], latestIteration = null })
 	if (pr.isDraft) reasons.push("draft");
 	for (const policy of has("human"))
 		reasons.push(`${policy.status}: ${policy.name}`);
-	for (const reviewer of pr.reviewers ?? [])
-		if (reviewer.isRequired && reviewer.vote === 0 && !reviewer.hasDeclined)
+	for (const reviewer of reviewers)
+		if (reviewer.isRequired && reviewer.vote === 0)
 			reasons.push(`required reviewer has not voted: ${reviewer.name}`);
 	if (reasons.length > 0) return result("waiting-on-human");
 
 	return result("merge-ready");
+}
+
+/** A watcher keeps waiting while any blocking check is pending and nothing blocks. */
+export function isWaiting(verdict) {
+	if (verdict.frontier === "waiting-on-checks") return true;
+	return (
+		verdict.frontier === "unknown" &&
+		verdict.policies.some(
+			(policy) => policy.blocking && policy.verdict === "checks",
+		)
+	);
+}
+
+/** The repository name a git remote URL points at, for https `_git/` and ssh `v3/` forms. */
+export function repositoryFromRemote(url) {
+	const trimmed = url.trim().replace(/\/+$/, "").replace(/\.git$/, "");
+	const https = /\/_git\/([^/?#]+)$/.exec(trimmed);
+	const ssh = /:v3\/[^/]+\/[^/]+\/([^/?#]+)$/.exec(trimmed);
+	const name = (https ?? ssh)?.[1];
+	return name === undefined ? null : decodeURIComponent(name);
+}
+
+function checkoutRepository() {
+	let url;
+	try {
+		url = execFileSync("git", ["remote", "get-url", "origin"], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+		});
+	} catch {
+		return null;
+	}
+	return repositoryFromRemote(url);
 }
 
 function azInvocation() {
@@ -189,11 +264,13 @@ function azInvocation() {
 		if (existsSync(python))
 			return {
 				command: python,
-				prefix: ["-IBm", "azure.cli"],
+				prefix: ["-X", "utf8", "-IBm", "azure.cli"],
 				env: { AZ_INSTALLER: "MSI" },
 			};
 	}
-	throw new Error("az.cmd with its bundled python.exe was not found on PATH");
+	throw new Error(
+		"az.cmd with its bundled python.exe was not found on PATH; this script supports the Azure CLI MSI layout on Windows",
+	);
 }
 
 function shown(args) {
@@ -204,9 +281,19 @@ function shown(args) {
 		.join(" ")}`;
 }
 
+function runAz(args) {
+	const { command, prefix, env } = azInvocation();
+	return execFileSync(command, [...prefix, ...args], {
+		encoding: "utf8",
+		env: { ...process.env, ...env, PYTHONIOENCODING: "utf-8" },
+		maxBuffer: 64 * 1024 * 1024,
+		stdio: ["ignore", "pipe", "pipe"],
+		timeout: AZ_CALL_SECONDS * 1000,
+		killSignal: "SIGKILL",
+	});
+}
+
 function makeAz(org, quiet) {
-	const { command, prefix, env: launcherEnv } = azInvocation();
-	const env = { ...process.env, ...launcherEnv, PYTHONIOENCODING: "utf-8" };
 	return (args) => {
 		const full = [
 			...args,
@@ -215,12 +302,7 @@ function makeAz(org, quiet) {
 			"-o",
 			"json",
 		];
-		const stdout = execFileSync(command, [...prefix, ...full], {
-			encoding: "utf8",
-			env,
-			maxBuffer: 64 * 1024 * 1024,
-			stdio: ["ignore", "pipe", "pipe"],
-		});
+		const stdout = runAz(full);
 		if (!quiet) console.log(`${shown(full)}\n${stdout.trim()}\n`);
 		return JSON.parse(stdout);
 	};
@@ -228,8 +310,17 @@ function makeAz(org, quiet) {
 
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function read(az, prId, { withThreads }) {
+function read(az, prId, { full }) {
 	const pr = az(["repos", "pr", "show", "--id", prId, "--query", QUERY.pr]);
+	const checkout = checkoutRepository();
+	if (checkout === null)
+		throw new Error(
+			"run this from a checkout of the PR's repository: no Azure DevOps origin remote here",
+		);
+	if (checkout.toLowerCase() !== String(pr.repository).toLowerCase())
+		throw new Error(
+			`PR ${prId} belongs to repository ${pr.repository}, but this checkout's origin is ${checkout}; stop and confirm the target`,
+		);
 	const policies = az([
 		"repos",
 		"pr",
@@ -240,7 +331,7 @@ function read(az, prId, { withThreads }) {
 		"--query",
 		QUERY.policies,
 	]);
-	if (!withThreads) return { pr, policies };
+	if (!full) return { pr, policies };
 	if (!GUID.test(pr.projectId ?? "") || !GUID.test(pr.repositoryId ?? ""))
 		throw new Error("the PR record has no project or repository id");
 	const route = [
@@ -253,12 +344,52 @@ function read(az, prId, { withThreads }) {
 	];
 	const invoke = (resource, query) =>
 		az(["devops", "invoke", "--area", "git", "--resource", resource, ...route, "--query", query]);
-	const threads = invoke("pullRequestThreads", QUERY.threads);
-	const latestIteration = invoke("pullRequestIterations", QUERY.iteration);
-	return { pr, policies, threads, latestIteration };
+	return {
+		pr,
+		policies,
+		threads: invoke("pullRequestThreads", QUERY.threads),
+		statuses: invoke("pullRequestStatuses", QUERY.statuses),
+		latestIteration: invoke("pullRequestIterations", QUERY.iteration),
+	};
 }
 
-function parseArgs(argv) {
+/**
+ * The bounded wait. Polls until no blocking check is pending (0) or the next
+ * poll would pass the bound (3), then delivers one full read whose verdict
+ * decides the exit code. An az failure or timeout delivers the last complete
+ * verdict and exits 1.
+ */
+export async function watch({
+	poll,
+	finalRead,
+	minutes,
+	interval,
+	sleep = (ms) => new Promise((wake) => setTimeout(wake, ms)),
+	now = () => performance.now(),
+	log = console.log,
+}) {
+	const deadline = now() + minutes * 60_000;
+	let last;
+	const deliver = (verdict) => {
+		log(JSON.stringify(verdict, null, 2));
+		return isWaiting(verdict) ? 3 : 0;
+	};
+	try {
+		for (;;) {
+			last = classify(poll());
+			log(`[${new Date().toISOString().slice(11, 19)}] ${last.frontier}: ${last.reasons.join("; ")}`);
+			if (!isWaiting(last) || now() + interval * 1000 > deadline) break;
+			await sleep(interval * 1000);
+		}
+		return deliver(classify(finalRead()));
+	} catch (error) {
+		log(`az read failed: ${error.stderr?.toString().trim() || error.message}`);
+		if (last) log(`last complete verdict:\n${JSON.stringify(last, null, 2)}`);
+		return 1;
+	}
+}
+
+export function parseArgs(argv) {
 	const options = { org: undefined, watch: undefined, interval: 60 };
 	const rest = [];
 	for (let i = 0; i < argv.length; i += 1) {
@@ -269,68 +400,46 @@ function parseArgs(argv) {
 		else rest.push(arg);
 	}
 	const [prId] = rest;
+	const finite = (value) => Number.isFinite(value) && value > 0;
 	if (
 		rest.length !== 1 ||
 		!/^\d+$/.test(prId) ||
-		(options.watch !== undefined && !(options.watch > 0)) ||
-		!(options.interval >= 15)
+		(options.org !== undefined && !/^https:\/\/\S+$/.test(options.org)) ||
+		(options.watch !== undefined && !(finite(options.watch) && options.watch <= 120)) ||
+		!(finite(options.interval) && options.interval >= 15 && options.interval <= 600)
 	)
 		throw new Error(USAGE);
 	return { prId, ...options };
 }
 
-/**
- * The bounded wait. Polls until the frontier leaves waiting-on-checks (0) or
- * the next poll would pass the bound (3), then prints one full read.
- */
-export async function watch({
-	poll,
-	finalRead,
-	minutes,
-	interval,
-	sleep = (ms) => new Promise((wake) => setTimeout(wake, ms)),
-	now = Date.now,
-	log = console.log,
-}) {
-	const deadline = now() + minutes * 60_000;
-	for (;;) {
-		const verdict = classify(poll());
-		const stamp = new Date(now()).toISOString().slice(11, 19);
-		log(`[${stamp}] ${verdict.frontier}: ${verdict.reasons.join("; ")}`);
-		const waiting = verdict.frontier === "waiting-on-checks";
-		if (!waiting || now() + interval * 1000 > deadline) {
-			log(JSON.stringify(classify(finalRead()), null, 2));
-			return waiting ? 3 : 0;
-		}
-		await sleep(interval * 1000);
+async function main(argv) {
+	if (argv[0] === "az") {
+		process.stdout.write(runAz(argv.slice(1)));
+		return 0;
 	}
-}
-
-async function main() {
-	const { prId, org, watch: minutes, interval } = parseArgs(
-		process.argv.slice(2),
-	);
-	const finalRead = () =>
-		read(makeAz(org, false), prId, { withThreads: true });
+	const { prId, org, watch: minutes, interval } = parseArgs(argv);
 	if (minutes === undefined) {
-		console.log(JSON.stringify(classify(finalRead()), null, 2));
+		const state = read(makeAz(org, false), prId, { full: true });
+		console.log(JSON.stringify(classify(state), null, 2));
 		return 0;
 	}
 	const quietAz = makeAz(org, true);
 	return watch({
-		poll: () => read(quietAz, prId, { withThreads: false }),
-		finalRead,
+		poll: () => read(quietAz, prId, { full: false }),
+		finalRead: () => read(makeAz(org, false), prId, { full: true }),
 		minutes,
 		interval,
 	});
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-	main().then(
-		(code) => process.exit(code),
+	main(process.argv.slice(2)).then(
+		(code) => {
+			process.exitCode = code;
+		},
 		(error) => {
 			console.error(error.stderr?.toString().trim() || error.message);
-			process.exit(1);
+			process.exitCode = 1;
 		},
 	);
 }
